@@ -19,6 +19,31 @@ export interface Keyframe {
   values: Partial<PropValues>;
 }
 
+/** 路径姿态模式：keep=保持原朝向（旋转仍由关键帧/默认值决定）；follow=跟随非零段方向 */
+export type PathOrientationMode = 'keep' | 'follow';
+
+/**
+ * 折线路径运动片段：点定义在父对象局部坐标系（与局部 tx/ty 同一坐标系），
+ * 片段内时间匀速映射为已走弧长，再定位段与段内位置。
+ * 几何长度一律按父局部坐标计算，不计父级缩放；父级运动最后作用于世界位置。
+ */
+export interface PathMotionClip {
+  id: string;
+  /** 父对象局部坐标系下的折线顶点（至少 1 个；相邻重复点形成零长段） */
+  points: Vec2[];
+  /** 片段起始时刻（秒）：t >= startTime 起平移由路径接管 */
+  startTime: number;
+  /** 片段结束时刻（秒）：决定匀速速度；t >= endTime 后钳制保持终点 */
+  endTime: number;
+  /** 姿态模式 */
+  orientation: PathOrientationMode;
+  /**
+   * 路径几何版本号：每次点编辑（拖点/增删点/改坐标）+1。
+   * 用于“旧索引迟到核对”：缓存的弧长索引 version 落后于它时一律重建。
+   */
+  version: number;
+}
+
 /** 稳定编号的场景对象 */
 export interface SceneObject {
   id: string;
@@ -35,6 +60,8 @@ export interface SceneObject {
   shape: ShapeDef;
   /** 背景标记：背景独立成根，不受角色躯干移动影响 */
   isBackground?: boolean;
+  /** 折线路径运动片段；null/undefined 表示无路径运动 */
+  pathMotion?: PathMotionClip | null;
 }
 
 export interface SceneDocument {

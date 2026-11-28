@@ -6,6 +6,22 @@ import type {
   SceneObject,
 } from './types';
 import { DEFAULT_LOCAL } from './scene';
+import {
+  resolvePathIndex,
+  samplePathMotion,
+  type PathIndex,
+  type PathMotionTrace,
+} from './pathMotion';
+
+/**
+ * 路径运动采样上下文：cache 为“段长+累计弧长”索引缓存（按 clip.version 核对），
+ * sink 用于收集每次路径采样的反查信息（路径版/段/运动时间/索引来源）。
+ * 两者都可省略：省略时路径仍生效，只是每次临时建索引、不产出 trace。
+ */
+export interface PathSampleContext {
+  cache: Map<string, PathIndex>;
+  sink?: (trace: PathMotionTrace) => void;
+}
 
 function clampTime(time: number, duration: number): number {
   if (time < 0) return 0;
@@ -62,26 +78,62 @@ export function sampleProp(
   return (before ?? after)!.values[prop] as number;
 }
 
-/** 采样对象在 time 处的完整局部属性 */
-export function sampleObject(obj: SceneObject, time: number): PropValues {
-  return {
+/**
+ * 采样对象在 time 处的完整局部属性。
+ *
+ * 写入来源互斥（不让两来源争写）：
+ * - t < pathMotion.startTime：普通关键帧/默认值写全部属性；
+ * - t >= startTime：路径接管 tx/ty（普通平移帧不再生效）；
+ *   follow 模式且当前段可定向时路径同时接管 rotation，
+ *   其余情况 rotation 仍由关键帧/默认值决定；
+ * - scaleX/scaleY 永远只由关键帧/默认值写。
+ * t >= endTime 后路径钳制保持终点。
+ */
+export function sampleObject(
+  obj: SceneObject,
+  time: number,
+  pathCtx?: PathSampleContext,
+): PropValues {
+  const base: PropValues = {
     tx: sampleProp(obj.keyframes, 'tx', time),
     ty: sampleProp(obj.keyframes, 'ty', time),
     rotation: sampleProp(obj.keyframes, 'rotation', time),
     scaleX: sampleProp(obj.keyframes, 'scaleX', time),
     scaleY: sampleProp(obj.keyframes, 'scaleY', time),
   };
+  const clip = obj.pathMotion;
+  if (!clip || clip.points.length === 0 || time < clip.startTime) {
+    return base;
+  }
+  const { index, source } = resolvePathIndex(clip, pathCtx?.cache);
+  const sampled = samplePathMotion(clip, index, time);
+  base.tx = sampled.tx;
+  base.ty = sampled.ty;
+  if (sampled.rotation !== null) {
+    base.rotation = sampled.rotation;
+  }
+  pathCtx?.sink?.({
+    objectId: obj.id,
+    clipId: clip.id,
+    indexSource: source,
+    ...sampled.trace,
+  });
+  return base;
 }
 
 /**
  * 采样整个文档：返回一份新文档，局部值替换为 time 处的求值结果，
  * 关键帧、层级、绘制顺序保持不变。
  */
-export function sampleDocument(doc: SceneDocument, rawTime: number): SceneDocument {
+export function sampleDocument(
+  doc: SceneDocument,
+  rawTime: number,
+  pathCtx?: PathSampleContext,
+): SceneDocument {
   const time = clampTime(rawTime, doc.duration);
   const objects: Record<string, SceneObject> = {};
   for (const [id, obj] of Object.entries(doc.objects)) {
-    objects[id] = { ...obj, local: sampleObject(obj, time) };
+    objects[id] = { ...obj, local: sampleObject(obj, time, pathCtx) };
   }
   return { ...doc, objects };
 }

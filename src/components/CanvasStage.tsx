@@ -1,7 +1,13 @@
 import { useEffect, useRef } from 'react';
 import type { WorkbenchStore } from '../core/store';
-import { hitRotateHandle, hitTest, renderScene } from '../core/renderer';
-import { invert, transformVector, type Mat3, type Vec2 } from '../core/math2d';
+import {
+  hitPathPoint,
+  hitRotateHandle,
+  hitTest,
+  pathParentWorld,
+  renderScene,
+} from '../core/renderer';
+import { invert, transformPoint, transformVector, type Mat3, type Vec2 } from '../core/math2d';
 import { useWorkbenchStore } from '../hooks/useStore';
 
 const CANVAS_W = 960;
@@ -10,6 +16,7 @@ const CANVAS_H = 560;
 type Gesture =
   | { kind: 'translate'; id: string; startPointer: Vec2; parentInvLinear: Mat3 }
   | { kind: 'rotate'; id: string; parentRotation: number }
+  | { kind: 'pathpoint'; id: string; pointIndex: number; parentWorldInv: Mat3 }
   | null;
 
 interface Props {
@@ -67,6 +74,25 @@ export function CanvasStage({ store }: Props) {
         };
         store.beginDrag(`旋转 ${obj.name}`);
         (e.target as Element).setPointerCapture(e.pointerId);
+        return;
+      }
+
+      // 其次判断路径拐点：命中后拖动的是父局部系下的路径点
+      const pointIndex = hitPathPoint(displayDoc, views, selectedId, p);
+      if (pointIndex !== null) {
+        const parentWorld = pathParentWorld(displayDoc, views, selectedId);
+        try {
+          gestureRef.current = {
+            kind: 'pathpoint',
+            id: selectedId,
+            pointIndex,
+            parentWorldInv: invert(parentWorld),
+          };
+          store.beginDrag(`拖动路径拐点 #${pointIndex}`);
+          (e.target as Element).setPointerCapture(e.pointerId);
+        } catch {
+          // 父级零缩放不可逆时无法换算，放弃本次拐点拖拽
+        }
         return;
       }
     }
@@ -131,6 +157,13 @@ export function CanvasStage({ store }: Props) {
       return;
     }
 
+    if (gesture.kind === 'pathpoint') {
+      // 世界指针位置 -> 父局部坐标路径点（几何长度不计父缩放，直接写父局部值）
+      const local = transformPoint(gesture.parentWorldInv, p);
+      store.dragPathPoint(gesture.id, gesture.pointIndex, local);
+      return;
+    }
+
     // rotate
     const view = s.views[gesture.id];
     if (!view) return;
@@ -172,6 +205,7 @@ export function CanvasStage({ store }: Props) {
       <p className="canvas-hint">
         画布逻辑尺寸 {CANVAS_W}×{CANVAS_H}，屏幕坐标系：x 向右、y 向下，旋转正值为顺时针。
         拖部件移动 · 拖顶部圆点旋转 · 背景不参与画布拾取（从对象树选中）。
+        选中带路径的对象后，可直接拖动绿色折线上的拐点。
       </p>
     </div>
   );

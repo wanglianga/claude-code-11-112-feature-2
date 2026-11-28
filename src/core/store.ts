@@ -5,17 +5,33 @@ import {
   CycleError,
   defaultLocal,
 } from './scene';
-import { SingularMatrixError, ShearUnsupportedError } from './math2d';
+import { SingularMatrixError, ShearUnsupportedError, type Vec2 } from './math2d';
 import {
   createInitialDocument,
 } from './character';
+import {
+  updatePathIndexFromSegment,
+  type PathIndex,
+  type PathMotionTrace,
+} from './pathMotion';
 import type {
   AnimatableProp,
   ObjectView,
+  PathOrientationMode,
   SceneDocument,
   SceneObject,
   ShapeDef,
 } from './types';
+
+/** 最近一次路径索引增量更新的处理范围（前段编辑影响后文距离的记录） */
+export interface PathIndexUpdateRecord {
+  objectId: string;
+  clipId: string;
+  pathVersion: number;
+  fromSeg: number;
+  toSeg: number;
+  reason: string;
+}
 
 interface HistoryEntry {
   label: string;
@@ -42,6 +58,10 @@ export interface StoreState {
   lastSavedAt: number | null;
   dirty: boolean;
   revision: number;
+  /** 最近一次播放/拖动采样中各对象的路径运动反查信息（路径版/段/运动时间） */
+  pathTraces: Record<string, PathMotionTrace>;
+  /** 最近一次路径索引增量更新处理的段范围（前段编辑影响后文距离的记录） */
+  lastPathIndexUpdate: PathIndexUpdateRecord | null;
 }
 
 const HISTORY_LIMIT = 120;
@@ -76,6 +96,11 @@ export class WorkbenchStore {
   private listeners = new Set<Listener>();
   /** useSyncExternalStore 要求 getSnapshot 引用稳定，状态对象缓存到下次 emit */
   private cachedState: StoreState | null = null;
+
+  /** 路径弧长索引缓存：键为 clip.id，采样时按 clip.version 做旧索引迟到核对 */
+  private pathCache = new Map<string, PathIndex>();
+  private pathTraces: Record<string, PathMotionTrace> = {};
+  private lastPathIndexUpdate: PathIndexUpdateRecord | null = null;
 
   /** 播放代数：每次停止/新编辑 +1，旧 rAF 循环发现代数过期即退出 */
   private playGeneration = 0;
@@ -139,6 +164,8 @@ export class WorkbenchStore {
       lastSavedAt: this.lastSavedAt,
       dirty: this.dirty,
       revision: this.revision,
+      pathTraces: this.pathTraces,
+      lastPathIndexUpdate: this.lastPathIndexUpdate,
     };
   }
 
@@ -217,6 +244,7 @@ export class WorkbenchStore {
     // 播放头时间保留，方便在同一时刻反复覆盖关键帧
     this.displayDoc = this.doc;
     this.scrubbing = false;
+    this.pathTraces = {};
     this.views = computeViews(this.displayDoc);
     this.repairSelection();
     this.dirty = true;
@@ -252,6 +280,7 @@ export class WorkbenchStore {
     draft.version += 1;
     this.doc = draft;
     this.displayDoc = this.doc;
+    this.pathTraces = {};
     this.views = computeViews(this.displayDoc);
     this.repairSelection();
     this.dirty = true;
@@ -420,6 +449,8 @@ export class WorkbenchStore {
       // 副本错位摆放，避免完全重叠
       copy.local = { ...copy.local, tx: copy.local.tx + 24, ty: copy.local.ty + 24 };
       copy.keyframes = [];
+      // 路径运动与关键帧一样不随复制带走（clip.id 是索引缓存键，必须唯一）
+      copy.pathMotion = null;
       draft.objects[newId] = copy;
       if (copy.parentId === null) draft.rootOrder.push(newId);
       this.selectedId = newId;
@@ -524,6 +555,189 @@ export class WorkbenchStore {
     });
   }
 
+  // ---------- 路径运动（折线按弧长匀速推进） ----------
+  /**
+   * 为对象启用路径运动：以当前局部位置为起点生成一条直角折线，
+   * 默认 4 秒走完，姿态跟随路径方向。
+   */
+  addPathMotion(id: string): void {
+    const obj = this.doc.objects[id];
+    if (!obj || obj.pathMotion) return;
+    const { tx, ty } = obj.local;
+    this.mutate('启用路径运动', (draft) => {
+      const o = draft.objects[id];
+      o.pathMotion = {
+        id: `path-${id}`,
+        points: [
+          { x: tx, y: ty },
+          { x: tx + 120, y: ty },
+          { x: tx + 120, y: ty + 90 },
+        ],
+        startTime: 0,
+        endTime: Math.min(Math.max(draft.duration, 1), 4),
+        orientation: 'follow',
+        version: 1,
+      };
+    });
+    this.afterPathGeometryEdit(id, 0, '启用路径运动');
+  }
+
+  removePathMotion(id: string): void {
+    const obj = this.doc.objects[id];
+    if (!obj?.pathMotion) return;
+    const clipId = obj.pathMotion.id;
+    this.mutate('移除路径运动', (draft) => {
+      draft.objects[id].pathMotion = null;
+    });
+    this.pathCache.delete(clipId);
+    this.lastPathIndexUpdate = null;
+  }
+
+  /** 修改片段起止时刻（endTime 必须大于 startTime，否则拒绝并保持原值） */
+  setPathClipTimes(id: string, startTime: number, endTime: number): void {
+    const obj = this.doc.objects[id];
+    if (!obj?.pathMotion) return;
+    if (!(Number.isFinite(startTime) && Number.isFinite(endTime))) return;
+    if (startTime < 0 || endTime <= startTime) {
+      this.lastError = '已拒绝修改片段时刻：结束时刻必须大于起始时刻（且起始时刻 ≥ 0），原时刻已保留。';
+      this.emit();
+      return;
+    }
+    this.mutate('修改路径片段时刻', (draft) => {
+      const clip = draft.objects[id].pathMotion;
+      if (clip) {
+        clip.startTime = startTime;
+        clip.endTime = endTime;
+      }
+    });
+  }
+
+  setPathOrientation(id: string, mode: PathOrientationMode): void {
+    const obj = this.doc.objects[id];
+    if (!obj?.pathMotion) return;
+    this.mutate('修改路径姿态模式', (draft) => {
+      const clip = draft.objects[id].pathMotion;
+      if (clip) clip.orientation = mode;
+    });
+  }
+
+  /** 数值修改某个拐点（父局部坐标），支持合并输入 */
+  setPathPoint(id: string, index: number, p: Vec2, commit = true): void {
+    const obj = this.doc.objects[id];
+    const clip = obj?.pathMotion;
+    if (!clip || index < 0 || index >= clip.points.length) return;
+    const apply = (draft: SceneDocument): void => {
+      const c = draft.objects[id].pathMotion;
+      if (c && index < c.points.length) {
+        c.points[index] = { x: p.x, y: p.y };
+        c.version += 1;
+      }
+    };
+    if (commit) {
+      this.mutate(`修改路径拐点 #${index}`, apply);
+    } else {
+      this.mutate(`修改路径拐点 #${index}`, apply, 'coalesce', `${id}:path:${index}`);
+    }
+    this.afterPathGeometryEdit(id, Math.max(0, index - 1), `修改拐点 #${index}`);
+  }
+
+  /** 在 afterIndex 之后插入新点（取相邻中点；afterIndex=-1 插到最前） */
+  insertPathPoint(id: string, afterIndex: number): void {
+    const obj = this.doc.objects[id];
+    const clip = obj?.pathMotion;
+    if (!clip || clip.points.length === 0) return;
+    const at = Math.max(-1, Math.min(afterIndex, clip.points.length - 1));
+    this.mutate('插入路径拐点', (draft) => {
+      const c = draft.objects[id].pathMotion;
+      if (!c) return;
+      const a = c.points[at] ?? c.points[0];
+      const b = c.points[at + 1] ?? c.points[c.points.length - 1];
+      const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+      c.points.splice(at + 1, 0, mid);
+      c.version += 1;
+    });
+    this.afterPathGeometryEdit(id, Math.max(0, at), '插入拐点');
+  }
+
+  /** 在末尾追加一个点（沿 +x 偏移 60，便于继续画折线） */
+  appendPathPoint(id: string): void {
+    const obj = this.doc.objects[id];
+    const clip = obj?.pathMotion;
+    if (!clip || clip.points.length === 0) return;
+    this.mutate('追加路径拐点', (draft) => {
+      const c = draft.objects[id].pathMotion;
+      if (!c || c.points.length === 0) return;
+      const last = c.points[c.points.length - 1];
+      c.points.push({ x: last.x + 60, y: last.y });
+      c.version += 1;
+    });
+    const pointCount = this.doc.objects[id].pathMotion?.points.length ?? 1;
+    this.afterPathGeometryEdit(id, Math.max(0, pointCount - 2), '追加拐点');
+  }
+
+  /** 删除拐点；至少保留 1 个点（单点即全零长路径：留起点与原朝向） */
+  removePathPoint(id: string, index: number): void {
+    const obj = this.doc.objects[id];
+    const clip = obj?.pathMotion;
+    if (!clip || clip.points.length <= 1) return;
+    if (index < 0 || index >= clip.points.length) return;
+    this.mutate(`删除路径拐点 #${index}`, (draft) => {
+      const c = draft.objects[id].pathMotion;
+      if (c && c.points.length > 1) {
+        c.points.splice(index, 1);
+        c.version += 1;
+      }
+    });
+    this.afterPathGeometryEdit(id, Math.max(0, index - 1), `删除拐点 #${index}`);
+  }
+
+  /** 画布拖动拐点：一次手势一条历史（配合 beginDrag/endDrag 使用） */
+  dragPathPoint(id: string, index: number, p: Vec2): void {
+    this.updateDrag((draft) => {
+      const c = draft.objects[id].pathMotion;
+      if (c && index >= 0 && index < c.points.length) {
+        c.points[index] = { x: p.x, y: p.y };
+        c.version += 1;
+      }
+    });
+    this.afterPathGeometryEdit(id, Math.max(0, index - 1), `拖动拐点 #${index}`);
+  }
+
+  /**
+   * 几何编辑后的索引增量更新：从受影响的最早一段起重算后文距离，
+   * 并记录本次处理的段范围（前段编辑 → 后文距离更新）。
+   * 仅当缓存索引恰为编辑前版本（version-1）时做增量，否则全量重建——
+   * 撤销/重做后缓存可能已过期，过期前缀不可信。
+   */
+  private afterPathGeometryEdit(id: string, fromSeg: number, reason: string): void {
+    const clip = this.doc.objects[id]?.pathMotion;
+    if (!clip) return;
+    const cached = this.pathCache.get(clip.id) ?? null;
+    const prev = cached && cached.version === clip.version - 1 ? cached : null;
+    const { index, range } = updatePathIndexFromSegment(
+      prev,
+      clip.points,
+      fromSeg,
+      clip.version,
+    );
+    this.pathCache.set(clip.id, index);
+    this.lastPathIndexUpdate = {
+      objectId: id,
+      clipId: clip.id,
+      pathVersion: clip.version,
+      fromSeg: range.fromSeg,
+      toSeg: range.toSeg,
+      reason,
+    };
+    this.emit();
+  }
+
+  /** 测试与 UI 反查用：读取某对象路径的当前缓存索引（可能为 undefined） */
+  getPathIndex(id: string): PathIndex | undefined {
+    const clip = this.doc.objects[id]?.pathMotion;
+    return clip ? this.pathCache.get(clip.id) : undefined;
+  }
+
   // ---------- 播放 / 时间轴 ----------
   private interruptPlayback(): void {
     if (this.rafId !== null) {
@@ -576,6 +790,7 @@ export class WorkbenchStore {
     this.interruptPlayback();
     this.playTime = 0;
     this.scrubbing = false;
+    this.pathTraces = {};
     this.displayDoc = this.doc;
     this.views = computeViews(this.displayDoc);
     this.emit();
@@ -591,7 +806,14 @@ export class WorkbenchStore {
 
   private applySample(t: number): void {
     this.playTime = t;
-    this.displayDoc = sampleDocument(this.doc, t);
+    const traces: Record<string, PathMotionTrace> = {};
+    this.displayDoc = sampleDocument(this.doc, t, {
+      cache: this.pathCache,
+      sink: (trace) => {
+        traces[trace.objectId] = trace;
+      },
+    });
+    this.pathTraces = traces;
     this.views = computeViews(this.displayDoc);
     this.emit();
   }
@@ -612,6 +834,9 @@ export class WorkbenchStore {
     this.displayDoc = this.doc;
     this.scrubbing = false;
     this.playTime = 0;
+    this.pathCache.clear();
+    this.pathTraces = {};
+    this.lastPathIndexUpdate = null;
     this.views = computeViews(this.displayDoc);
     this.lastSavedAt = savedAt;
     this.dirty = false;
@@ -629,6 +854,9 @@ export class WorkbenchStore {
     this.displayDoc = fresh;
     this.scrubbing = false;
     this.playTime = 0;
+    this.pathCache.clear();
+    this.pathTraces = {};
+    this.lastPathIndexUpdate = null;
     this.views = computeViews(fresh);
     this.dirty = true;
     this.repairSelection();

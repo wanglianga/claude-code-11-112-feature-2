@@ -6,6 +6,52 @@ import type { HitResult, ObjectView, SceneDocument, ShapeDef } from './types';
  * 绘制顺序遵循 order（先画的在下层）。
  */
 
+const IDENTITY_MAT: Mat3 = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+
+/**
+ * 路径拐点命中的世界坐标换算：路径点定义在父对象局部坐标系，
+ * 世界坐标 = 父世界矩阵 × 路径点（父运动最后作用于世界位置）；
+ * 根对象的父局部系即画布世界系。
+ */
+export function pathParentWorld(
+  doc: SceneDocument,
+  views: Record<string, ObjectView>,
+  objectId: string,
+): Mat3 {
+  const obj = doc.objects[objectId];
+  if (!obj || obj.parentId === null) return IDENTITY_MAT;
+  return views[obj.parentId]?.world ?? IDENTITY_MAT;
+}
+
+/** 选中对象路径折线的世界坐标点列（无路径时返回 null） */
+export function pathWorldPoints(
+  doc: SceneDocument,
+  views: Record<string, ObjectView>,
+  objectId: string,
+): Vec2[] | null {
+  const clip = doc.objects[objectId]?.pathMotion;
+  if (!clip || clip.points.length === 0) return null;
+  const parentWorld = pathParentWorld(doc, views, objectId);
+  return clip.points.map((p) => transformPoint(parentWorld, p));
+}
+
+/** 路径拐点命中（世界坐标，固定屏幕半径）；返回命中点索引，未命中为 null */
+export function hitPathPoint(
+  doc: SceneDocument,
+  views: Record<string, ObjectView>,
+  objectId: string,
+  point: Vec2,
+): number | null {
+  const worldPoints = pathWorldPoints(doc, views, objectId);
+  if (!worldPoints) return null;
+  for (let i = 0; i < worldPoints.length; i++) {
+    if (Math.hypot(point.x - worldPoints[i].x, point.y - worldPoints[i].y) <= 8) {
+      return i;
+    }
+  }
+  return null;
+}
+
 interface RenderOptions {
   selectedId: string | null;
   hoverId: string | null;
@@ -38,6 +84,7 @@ export function renderScene(
 
   // 选中高亮与变换手柄
   if (options.selectedId && views[options.selectedId] && !options.playing) {
+    drawPathOverlay(ctx, doc, views, options.selectedId);
     drawSelection(ctx, doc, views[options.selectedId]);
   }
   if (
@@ -203,6 +250,68 @@ function shapePath(ctx: CanvasRenderingContext2D, shape: ShapeDef): void {
       break;
     }
   }
+}
+
+/**
+ * 路径运动叠加层：折线（虚线）+ 拐点手柄（起点绿、终点红、中间蓝）。
+ * 路径点定义在父局部系，经父世界矩阵换算到画布；零长段画为普通线段（长度 0 不可见），
+ * 其端点仍可作为拐点拖出。
+ */
+function drawPathOverlay(
+  ctx: CanvasRenderingContext2D,
+  doc: SceneDocument,
+  views: Record<string, ObjectView>,
+  objectId: string,
+): void {
+  const clip = doc.objects[objectId]?.pathMotion;
+  if (!clip) return;
+  const worldPoints = pathWorldPoints(doc, views, objectId);
+  if (!worldPoints || worldPoints.length === 0) return;
+
+  ctx.save();
+  // 折线
+  ctx.strokeStyle = '#0d9e8a';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([7, 5]);
+  ctx.beginPath();
+  worldPoints.forEach((p, i) => {
+    if (i === 0) ctx.moveTo(p.x, p.y);
+    else ctx.lineTo(p.x, p.y);
+  });
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // 段方向小箭头（仅非零段，提示 follow 朝向来源）
+  for (let i = 0; i < worldPoints.length - 1; i++) {
+    const a = worldPoints[i];
+    const b = worldPoints[i + 1];
+    const len = Math.hypot(b.x - a.x, b.y - a.y);
+    if (len < 24) continue;
+    const mx = (a.x + b.x) / 2;
+    const my = (a.y + b.y) / 2;
+    const ux = (b.x - a.x) / len;
+    const uy = (b.y - a.y) / len;
+    ctx.beginPath();
+    ctx.moveTo(mx + ux * 7, my + uy * 7);
+    ctx.lineTo(mx - ux * 4 - uy * 4, my - uy * 4 + ux * 4);
+    ctx.lineTo(mx - ux * 4 + uy * 4, my - uy * 4 - ux * 4);
+    ctx.closePath();
+    ctx.fillStyle = '#0d9e8a';
+    ctx.fill();
+  }
+
+  // 拐点手柄
+  worldPoints.forEach((p, i) => {
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 6, 0, Math.PI * 2);
+    ctx.fillStyle =
+      i === 0 ? '#2fae5f' : i === worldPoints.length - 1 ? '#d95555' : '#2f7cf6';
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  });
+  ctx.restore();
 }
 
 /** 选中框 + 旋转手柄 + 缩放手柄（世界坐标下绘制，但线宽做屏幕补偿） */

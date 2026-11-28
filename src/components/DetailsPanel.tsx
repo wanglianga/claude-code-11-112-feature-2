@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type ReactElement } from 'react';
 import type { WorkbenchStore } from '../core/store';
 import { useWorkbenchStore } from '../hooks/useStore';
-import type { AnimatableProp } from '../core/types';
+import { buildPathIndex } from '../core/pathMotion';
+import type { AnimatableProp, PathOrientationMode } from '../core/types';
 
 interface Props {
   store: WorkbenchStore;
@@ -66,6 +67,179 @@ function NumberInput(props: {
   );
 }
 
+const INDEX_SOURCE_LABELS: Record<string, string> = {
+  'cache-hit': '缓存命中',
+  built: '首次构建',
+  'stale-rebuilt': '旧索引迟到，已按当前路径版重建',
+};
+
+/**
+ * 路径运动编辑区：拐点增删改、片段起止时刻、姿态模式，
+ * 以及画布位置的反查信息（所用路径版、段、运动时间、索引处理范围）。
+ */
+function PathMotionSection({
+  store,
+  objectId,
+}: {
+  store: WorkbenchStore;
+  objectId: string;
+}): ReactElement {
+  const state = useWorkbenchStore(store);
+  const obj = state.doc.objects[objectId];
+  const clip = obj?.pathMotion ?? null;
+  const trace = state.pathTraces[objectId];
+  const lastUpdate = state.lastPathIndexUpdate;
+
+  if (!obj) return <></>;
+
+  if (!clip) {
+    return (
+      <section className="path-motion">
+        <h4>路径运动（折线按弧长匀速）</h4>
+        <p className="muted">
+          未启用。启用后：t≥起始时刻时对象沿父局部系中的折线路径匀速运动（拐弯不忽快忽慢），
+          结束时刻保持终点。
+        </p>
+        <button onClick={() => store.addPathMotion(objectId)}>启用路径运动</button>
+      </section>
+    );
+  }
+
+  const index = buildPathIndex(clip.points, clip.version);
+  const segCount = Math.max(0, clip.points.length - 1);
+
+  return (
+    <section className="path-motion">
+      <h4>路径运动（折线按弧长匀速）</h4>
+      <p className="id-line">
+        路径版 <code>v{clip.version}</code> · {clip.points.length} 点 / {segCount} 段 · 总弧长{' '}
+        {fmt(index.total)}（父局部几何长度，不计父缩放）
+      </p>
+
+      <div className="path-times">
+        <label className="prop-row">
+          <span>起始时刻 (s)</span>
+          <NumberInput
+            value={Number(clip.startTime.toFixed(4))}
+            step={0.1}
+            onLive={() => undefined}
+            onCommit={(v) => store.setPathClipTimes(objectId, v, clip.endTime)}
+          />
+        </label>
+        <label className="prop-row">
+          <span>结束时刻 (s)</span>
+          <NumberInput
+            value={Number(clip.endTime.toFixed(4))}
+            step={0.1}
+            onLive={() => undefined}
+            onCommit={(v) => store.setPathClipTimes(objectId, clip.startTime, v)}
+          />
+        </label>
+        <label className="prop-row">
+          <span>姿态模式</span>
+          <select
+            value={clip.orientation}
+            onChange={(e) =>
+              store.setPathOrientation(objectId, e.target.value as PathOrientationMode)
+            }
+          >
+            <option value="follow">跟随非零段方向（尖角瞬变）</option>
+            <option value="keep">保持原朝向（旋转走关键帧）</option>
+          </select>
+        </label>
+      </div>
+
+      <ul className="path-point-list">
+        {clip.points.map((p, i) => (
+          <li key={i} className="path-point-row">
+            <span className="path-point-name">
+              #{i}
+              {i === 0 ? ' 起点' : i === clip.points.length - 1 ? ' 终点' : ''}
+            </span>
+            <NumberInput
+              value={Number(p.x.toFixed(4))}
+              step={1}
+              onLive={(v) => store.setPathPoint(objectId, i, { x: v, y: p.y }, false)}
+              onCommit={(v) => store.setPathPoint(objectId, i, { x: v, y: p.y }, true)}
+            />
+            <NumberInput
+              value={Number(p.y.toFixed(4))}
+              step={1}
+              onLive={(v) => store.setPathPoint(objectId, i, { x: p.x, y: v }, false)}
+              onCommit={(v) => store.setPathPoint(objectId, i, { x: p.x, y: v }, true)}
+            />
+            <button
+              className="small"
+              title="在此点后插入拐点（取相邻中点）"
+              onClick={() => store.insertPathPoint(objectId, i)}
+            >
+              ＋
+            </button>
+            <button
+              className="danger small"
+              disabled={clip.points.length <= 1}
+              title={clip.points.length <= 1 ? '至少保留 1 个点' : '删除该拐点'}
+              onClick={() => store.removePathPoint(objectId, i)}
+            >
+              ✕
+            </button>
+          </li>
+        ))}
+      </ul>
+      <div className="kf-actions">
+        <button onClick={() => store.appendPathPoint(objectId)}>在末尾加点</button>
+        <button className="danger" onClick={() => store.removePathMotion(objectId)}>
+          移除路径运动
+        </button>
+      </div>
+
+      <p className="muted">
+        片段内（t≥{fmt(clip.startTime)}s）平移由路径接管，普通平移帧仅起始时刻前生效；
+        t≥{fmt(clip.endTime)}s 保持终点。零长段不占时不定向；全路径零长时留起点与原朝向。
+        可直接在画布上拖动拐点。
+      </p>
+
+      <h4>位置反查（播放/拖动时间轴时）</h4>
+      {trace ? (
+        <table className="view-table">
+          <tbody>
+            <tr>
+              <th>所用路径版</th>
+              <td>v{trace.pathVersion}（索引来源：{INDEX_SOURCE_LABELS[trace.indexSource]}）</td>
+            </tr>
+            <tr>
+              <th>所在段 / 段内参数</th>
+              <td>
+                {trace.segmentIndex < 0
+                  ? '全零长路径（留起点）'
+                  : `段 #${trace.segmentIndex} / u=${fmt(trace.u)}`}
+              </td>
+            </tr>
+            <tr>
+              <th>运动时间 / 已走弧长</th>
+              <td>
+                {fmt(trace.motionTime)} s / {fmt(trace.arcLength)}（总长 {fmt(trace.totalLength)}）
+              </td>
+            </tr>
+            <tr>
+              <th>后段定位处理范围</th>
+              <td>二分定位比较 {trace.locateVisits} 次（无需重查前段累计）</td>
+            </tr>
+          </tbody>
+        </table>
+      ) : (
+        <p className="muted">拖动时间轴或播放后，此处反查画布位置所用的路径版、段与运动时间。</p>
+      )}
+      {lastUpdate && lastUpdate.objectId === objectId && (
+        <p className="id-line">
+          前段编辑处理范围：{lastUpdate.reason} → 重算段 [{lastUpdate.fromSeg}…
+          {lastUpdate.toSeg}]（路径版 v{lastUpdate.pathVersion}）
+        </p>
+      )}
+    </section>
+  );
+}
+
 export function DetailsPanel({ store }: Props) {
   const state = useWorkbenchStore(store);
   const { doc, displayDoc, views, selectedId, playTime } = state;
@@ -123,6 +297,8 @@ export function DetailsPanel({ store }: Props) {
           </p>
         )}
       </section>
+
+      <PathMotionSection store={store} objectId={selectedId} />
 
       <section>
         <h4>实际访问对象视图（当前画布真实值）</h4>

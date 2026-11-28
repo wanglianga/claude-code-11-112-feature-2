@@ -473,6 +473,74 @@ canvas.stage:active {
   color: #fff;
 }
 
+/* 路径运动片段区间（时间轴） */
+.path-clip-band {
+  position: absolute;
+  top: 12px;
+  height: 9px;
+  background: rgba(13, 158, 138, 0.55);
+  border-radius: 3px;
+  pointer-events: auto;
+}
+
+.path-clip-hold {
+  position: absolute;
+  top: 12px;
+  height: 9px;
+  background: rgba(13, 158, 138, 0.18);
+  border-radius: 0 3px 3px 0;
+  pointer-events: auto;
+}
+
+/* 路径运动编辑区 */
+.path-motion h4 {
+  margin: 10px 0 6px;
+}
+
+.path-times {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0;
+}
+
+.path-times select {
+  flex: 1;
+  min-width: 0;
+}
+
+.path-point-list {
+  list-style: none;
+  margin: 8px 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.path-point-row {
+  display: grid;
+  grid-template-columns: 64px 1fr 1fr auto auto;
+  gap: 4px;
+  align-items: center;
+}
+
+.path-point-row input {
+  width: 100%;
+  min-width: 0;
+}
+
+.path-point-name {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+button.small {
+  padding: 2px 7px;
+  font-size: 12px;
+}
+
 @media (max-width: 1100px) {
   .workspace {
     grid-template-columns: 220px 1fr;

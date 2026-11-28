@@ -77,4 +77,32 @@ describe('App 挂载与端到端冒烟', () => {
     expect(screen.getByRole('alert').textContent).toContain('不可逆');
     expect(select.value).toBe('pelvis');
   });
+
+  it('启用路径运动：详情出现路径编辑区、拐点列表与时间轴片段区间', () => {
+    vi.useFakeTimers();
+    render(<App />);
+
+    fireEvent.click(screen.getByTestId('tree-node-torso'));
+    const details = screen.getByText(/详情：躯干/).closest('.panel')!;
+    // 未启用时只有启用按钮
+    fireEvent.click(within(details as HTMLElement).getByText('启用路径运动'));
+
+    // 路径编辑区出现：路径版、拐点行、姿态模式、移除按钮
+    expect(within(details as HTMLElement).getAllByText(/路径版/).length).toBeGreaterThan(0);
+    expect(within(details as HTMLElement).getByText(/总弧长/)).toBeTruthy();
+    expect(within(details as HTMLElement).getByText('移除路径运动')).toBeTruthy();
+    expect(within(details as HTMLElement).getByText('在末尾加点')).toBeTruthy();
+    expect(details.querySelectorAll('.path-point-row').length).toBe(3);
+    // 时间轴出现片段区间条
+    expect(document.querySelector('.path-clip-band')).toBeTruthy();
+
+    // 追加一个拐点
+    fireEvent.click(within(details as HTMLElement).getByText('在末尾加点'));
+    expect(details.querySelectorAll('.path-point-row').length).toBe(4);
+
+    // 移除路径运动后回到未启用状态
+    fireEvent.click(within(details as HTMLElement).getByText('移除路径运动'));
+    expect(within(details as HTMLElement).getByText('启用路径运动')).toBeTruthy();
+    expect(document.querySelector('.path-clip-band')).toBeFalsy();
+  });
 });
